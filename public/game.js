@@ -16,7 +16,7 @@ const roomEl = document.getElementById("room");
 const btnMusic = document.getElementById("btnMusic");
 
 /* ===================== CONFIG ===================== */
-const WS_URL = "ws://192.168.18.80:3000"; // <-- apna LAN IP yahan
+const WS_URL = "wss://classic-janith-octoontechnologies-a98f3342.koyeb.app";  // <-- apna LAN IP yahan
 const INPUT_SEND_MS = 50;
 const RENDER_DELAY_MS = 90;
 

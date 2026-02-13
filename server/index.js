@@ -5,18 +5,20 @@ const WebSocket = require("ws");
 const PORT = process.env.PORT || 3000;
 
 /* ===================== GAME CONFIG ===================== */
-const TICK_RATE = 30;
-const WORLD_W = 1600; // medium boxed map
+const TICK_RATE = 30;     // physics
+const SEND_RATE = 12;     // network broadcast (✅ lower = less lag)
+
+const WORLD_W = 1600;
 const WORLD_H = 1000;
 
 const BASE_SPEED = 4.6;
-const BOOST_MULT = 1.55; // sprint speed
+const BOOST_MULT = 1.55;
 const SEG_GAP = 10;
 
-const START_SCORE = 5; // ✅ everyone starts with 5
+const START_SCORE = 5;
 const START_LEN = 14 + START_SCORE;
 
-const FOOD_TARGET = 140; // ✅ keep this many foods always
+const FOOD_TARGET = 90; // ✅ reduced for less payload (was 140)
 
 const SKINS = [
     "#ffffff", "#ff4d4d", "#4da6ff", "#4dff88", "#ffcc00",
@@ -102,7 +104,8 @@ function dropFoodAlongBody(room, player) {
     // extra drops = score (spread)
     for (let k = 0; k < player.score; k++) {
         const idx = Math.floor(rand(0, player.body.length));
-        const seg = player.body[idx];
+        const seg = player.body[idx] || player.body[player.body.length - 1];
+        if (!seg) break;
         room.foods.push(spawnFood(seg.x + rand(-12, 12), seg.y + rand(-12, 12)));
     }
 }
@@ -117,13 +120,13 @@ function killPlayer(room, victimId, killerName) {
 
     dropFoodAlongBody(room, victim);
 
-    // tell victim
+    // tell victim only
     safeSend(room.clients.get(victimId), { type: "dead", killedBy: victim.killedBy });
 
-    // tell everyone (kill feed)
+    // tell everyone killfeed
     broadcast(room, { type: "killfeed", victim: victim.name, killer: victim.killedBy });
 
-    // remove body so it doesn't keep colliding; keep player object for respawn
+    // remove body so it doesn't keep colliding
     victim.body = [];
 }
 
@@ -142,6 +145,7 @@ wss.on("connection", (ws) => {
             if (!rooms.has(roomCode)) rooms.set(roomCode, makeRoom());
             room = rooms.get(roomCode);
 
+            // ensure skin uniqueness-ish (not strict, but good enough)
             const player = spawnPlayer(String(msg.name || "Player"));
             playerId = player.id;
 
@@ -178,90 +182,103 @@ wss.on("connection", (ws) => {
         if (room && playerId) {
             room.players.delete(playerId);
             room.clients.delete(playerId);
+
+            // if room empty, remove room
             if (room.clients.size === 0) rooms.delete(roomCode);
         }
     });
 });
 
-/* ===================== GAME LOOP ===================== */
-setInterval(() => {
-    rooms.forEach((room) => {
-        while (room.foods.length < FOOD_TARGET) room.foods.push(spawnFood());
+/* ===================== GAME LOOP (PHYSICS) ===================== */
+function stepRoom(room) {
+    // keep food filled
+    while (room.foods.length < FOOD_TARGET) room.foods.push(spawnFood());
 
-        // move alive players
-        room.players.forEach((p) => {
-            if (!p.alive || !p.body.length) return;
+    // move alive players
+    room.players.forEach((p) => {
+        if (!p.alive || !p.body.length) return;
 
-            const turnSpeed = 0.12;
-            let diff = p.targetAngle - p.angle;
-            diff = Math.atan2(Math.sin(diff), Math.cos(diff));
-            p.angle += clamp(diff, -turnSpeed, turnSpeed);
+        const turnSpeed = 0.12;
+        let diff = p.targetAngle - p.angle;
+        diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+        p.angle += clamp(diff, -turnSpeed, turnSpeed);
 
-            const speed = p.boosting ? BASE_SPEED * BOOST_MULT : BASE_SPEED;
+        const speed = p.boosting ? BASE_SPEED * BOOST_MULT : BASE_SPEED;
 
-            p.body[0].x += Math.cos(p.angle) * speed;
-            p.body[0].y += Math.sin(p.angle) * speed;
+        p.body[0].x += Math.cos(p.angle) * speed;
+        p.body[0].y += Math.sin(p.angle) * speed;
 
-            p.body[0].x = clamp(p.body[0].x, 20, WORLD_W - 20);
-            p.body[0].y = clamp(p.body[0].y, 20, WORLD_H - 20);
+        // boxed world
+        p.body[0].x = clamp(p.body[0].x, 20, WORLD_W - 20);
+        p.body[0].y = clamp(p.body[0].y, 20, WORLD_H - 20);
 
-            for (let i = 1; i < p.body.length; i++) {
-                const prev = p.body[i - 1];
-                const seg = p.body[i];
-                const dx = prev.x - seg.x;
-                const dy = prev.y - seg.y;
-                const dist = Math.hypot(dx, dy) || 1;
+        for (let i = 1; i < p.body.length; i++) {
+            const prev = p.body[i - 1];
+            const seg = p.body[i];
+            const dx = prev.x - seg.x;
+            const dy = prev.y - seg.y;
+            const dist = Math.hypot(dx, dy) || 1;
 
-                if (dist > SEG_GAP) {
-                    seg.x += (dx / dist) * (dist - SEG_GAP);
-                    seg.y += (dy / dist) * (dist - SEG_GAP);
-                }
-            }
-
-            // eat food: +1 point per dot
-            for (let i = room.foods.length - 1; i >= 0; i--) {
-                const f = room.foods[i];
-                const dx = p.body[0].x - f.x;
-                const dy = p.body[0].y - f.y;
-                if (dx * dx + dy * dy < 200) {
-                    room.foods.splice(i, 1);
-                    p.score += 1;
-                    const tail = p.body[p.body.length - 1];
-                    p.body.push({ x: tail.x, y: tail.y });
-                }
-            }
-        });
-
-        // collisions (no self-collision)
-        const alive = Array.from(room.players.values()).filter(p => p.alive && p.body.length);
-
-        for (const a of alive) {
-            const ax = a.body[0].x;
-            const ay = a.body[0].y;
-
-            for (const b of alive) {
-                if (a.id === b.id) continue;
-
-                for (let k = 0; k < b.body.length; k++) {
-                    const seg = b.body[k];
-                    const dx = ax - seg.x;
-                    const dy = ay - seg.y;
-                    if (dx * dx + dy * dy < 150) {
-                        killPlayer(room, a.id, b.name);
-                        break;
-                    }
-                }
-                if (!a.alive) break;
+            if (dist > SEG_GAP) {
+                seg.x += (dx / dist) * (dist - SEG_GAP);
+                seg.y += (dy / dist) * (dist - SEG_GAP);
             }
         }
 
+        // eat food: +1 point per dot
+        for (let i = room.foods.length - 1; i >= 0; i--) {
+            const f = room.foods[i];
+            const dx = p.body[0].x - f.x;
+            const dy = p.body[0].y - f.y;
+            if (dx * dx + dy * dy < 200) {
+                room.foods.splice(i, 1);
+                p.score += 1;
+                const tail = p.body[p.body.length - 1];
+                p.body.push({ x: tail.x, y: tail.y });
+            }
+        }
+    });
+
+    // collisions (no self-collision)
+    const alive = Array.from(room.players.values()).filter(p => p.alive && p.body.length);
+
+    for (const a of alive) {
+        const ax = a.body[0].x;
+        const ay = a.body[0].y;
+
+        for (const b of alive) {
+            if (a.id === b.id) continue;
+
+            for (let k = 0; k < b.body.length; k++) {
+                const seg = b.body[k];
+                const dx = ax - seg.x;
+                const dy = ay - seg.y;
+
+                if (dx * dx + dy * dy < 150) {
+                    killPlayer(room, a.id, b.name);
+                    break;
+                }
+            }
+            if (!a.alive) break;
+        }
+    }
+}
+
+// ✅ Physics loop
+setInterval(() => {
+    rooms.forEach(stepRoom);
+}, 1000 / TICK_RATE);
+
+// ✅ Network broadcast loop (less lag)
+setInterval(() => {
+    rooms.forEach((room) => {
         broadcast(room, {
             type: "state",
             players: Array.from(room.players.values()),
             foods: room.foods
         });
     });
-}, 1000 / TICK_RATE);
+}, 1000 / SEND_RATE);
 
 server.listen(PORT, "0.0.0.0", () => {
     console.log(`Snake-IO server listening on 0.0.0.0:${PORT}`);
